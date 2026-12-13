@@ -33,6 +33,7 @@ from app.services.ai.base import (
     AIProviderNotConfigured,
     AIProviderQuotaExceeded,
     AIProviderTimeout,
+    AIProviderUnavailable,
 )
 from app.services.ai.schemas import (
     AnswerEvaluation,
@@ -1279,9 +1280,12 @@ async def generate_interview_questions(
         raise HTTPException(status_code=503, detail=str(error)) from error
     except AIInvalidResponse as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
+    except AIProviderUnavailable as error:
+        logger.warning("AI provider unavailable provider=%s error_type=%s", provider.name, type(error).__name__)
+        raise HTTPException(status_code=503, detail=str(error)) from error
     except AIProviderError as error:
         logger.warning("AI provider request failed provider=%s error_type=%s", provider.name, type(error).__name__)
-        raise HTTPException(status_code=503, detail="Question generation is temporarily unavailable.") from error
+        raise HTTPException(status_code=503, detail="The AI question provider returned an unexpected error. Please retry.") from error
 
     saved = [
         QuestionAsked(

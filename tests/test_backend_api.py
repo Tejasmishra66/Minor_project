@@ -21,7 +21,7 @@ from app import main as backend_main
 from app.main import app, get_db
 from app.services.auth import get_current_user
 from app.services.ai import get_ai_provider
-from app.services.ai.base import AIInvalidResponse, AIProviderQuotaExceeded
+from app.services.ai.base import AIInvalidResponse, AIProviderQuotaExceeded, AIProviderUnavailable
 from app.services.ai.schemas import AnswerEvaluation, GeneratedQuestions, category_distribution
 from app.models import Answer, Candidate, FinalReport, InterviewSession, QuestionAsked, ResumeProfile, User
 
@@ -1302,6 +1302,24 @@ def test_quota_error_is_safe_and_not_persisted(client):
     ids = uploaded.json()
     response = api.post("/interview/generate", json={"candidate_id": ids["candidate_id"], "session_id": ids["session_id"]})
     assert response.status_code == 429
+    with session_factory() as session:
+        assert session.scalars(select(QuestionAsked)).all() == []
+
+
+def test_provider_unavailable_preserves_safe_actionable_message(client):
+    api, session_factory = client
+    safe_message = "Gemini generation is temporarily unavailable."
+    app.dependency_overrides[get_ai_provider] = lambda: FakeQuestionProvider(AIProviderUnavailable(safe_message))
+    uploaded = api.post("/resume/upload", files={"file": ("synthetic.docx", docx_bytes(), "application/docx")})
+    ids = uploaded.json()
+
+    response = api.post("/interview/generate", json={
+        "candidate_id": ids["candidate_id"], "session_id": ids["session_id"], "count": 5,
+    })
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == safe_message
+    assert "API key" not in response.text
     with session_factory() as session:
         assert session.scalars(select(QuestionAsked)).all() == []
 

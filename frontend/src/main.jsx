@@ -1,19 +1,39 @@
-import React, { createContext, StrictMode, useContext, useEffect, useState } from "react";
+import React, { createContext, StrictMode, useContext, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter, Link, Navigate, Outlet, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { nextQuestionIndex, previousQuestionIndex } from "./interviewNavigation.js";
 import { protectedRouteState, validateAuthForm } from "./authHelpers.js";
+import { getSpeechRecognitionConstructor, speakText, stopSpeech } from "./browserSpeech.js";
+import { CameraAttentionPanel } from "./cameraAttention.jsx";
 import "./styles.css";
 
 const API = "/api";
 let csrfToken = "";
 const AuthContext = createContext(null);
 
+class ApiRequestError extends Error {
+  constructor(message, status = null, networkErrorType = null) {
+    super(message);
+    this.name = "ApiRequestError";
+    this.status = status;
+    this.networkErrorType = networkErrorType;
+  }
+}
+
 async function requestJson(path, options) {
   const method = (options?.method || "GET").toUpperCase();
   const headers = new Headers(options?.headers || {});
   if (["POST", "PUT", "PATCH", "DELETE"].includes(method) && csrfToken) headers.set("X-CSRF-Token", csrfToken);
-  const response = await fetch(`${API}${path}`, { credentials: "include", ...options, headers });
+  let response;
+  try {
+    response = await fetch(`${API}${path}`, { credentials: "include", ...options, headers });
+  } catch (networkError) {
+    throw new ApiRequestError(
+      "Could not reach the interview server. Check your connection and try again.",
+      null,
+      networkError?.name || "NetworkError",
+    );
+  }
   const body = await response.json().catch(() => ({}));
   if (response.status === 401 && path !== "/auth/me" && path !== "/auth/login" && typeof window !== "undefined") {
     window.dispatchEvent(new Event("resume-auth-expired"));
@@ -28,10 +48,30 @@ async function requestJson(path, options) {
           return location ? `${location}: ${item.msg}` : item.msg;
         }).filter(Boolean).join(" ") || "The request could not be completed."
         : "The request could not be completed.";
-    throw new Error(detail);
+    throw new ApiRequestError(detail, response.status);
   }
   if (typeof body.csrf_token === "string") csrfToken = body.csrf_token;
   return body;
+}
+
+function questionGenerationErrorMessage(error, stage) {
+  if (stage === "session") {
+    if (error.status === 401 || error.status === 403) return "Your sign-in session expired. Sign in again before preparing an interview.";
+    if (error.status === 404) return "The selected resume could not be found. Reload your resume list and try again.";
+    if (error.status === 422) return "This resume profile cannot start an interview yet. Review the profile and try again.";
+    if (error.status === 409) return "An interview session could not be created for this resume. Refresh and try again.";
+    if (error.status === 503) return "The interview service could not create a session right now. Please retry.";
+  }
+  if (error.status === 401 || error.status === 403) return "Your sign-in session expired or is no longer authorized. Sign in and try again.";
+  if (error.status === 404) return "The selected resume or interview session could not be found. Select the resume again and retry.";
+  if (error.status === 409) return "Questions already exist for this interview session. Start a new interview session to generate another set.";
+  if (error.status === 422) return "The resume profile or question setup needs attention. Review the selected resume and try again.";
+  if (error.status === 429) return "Gemini rate limit or quota was reached. Wait a moment before trying again.";
+  if (error.status === 502) return "The AI response did not pass question validation. Please retry generation.";
+  if (error.status === 503) return "The AI question provider is temporarily unavailable. Please retry in a moment.";
+  if (error.status === 504) return "The AI question provider timed out. Please retry generation.";
+  if (error.status >= 500) return "The interview server could not complete question generation. Please retry.";
+  return error.message || "Question generation could not be completed. Please retry.";
 }
 
 function AuthProvider({ children }) {
@@ -307,12 +347,14 @@ function PreparePage() {
   const [jobRole, setJobRole] = useState("");
   const [jobDescription, setJobDescription] = useState("");
   const [count, setCount] = useState(5);
+  const [interviewMode, setInterviewMode] = useState("voice");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [generated, setGenerated] = useState(null);
   useEffect(() => { requestJson("/resumes").then((result) => setResumes(result.items)).catch((loadError) => setError(loadError.message)); }, []);
   async function generate(event) {
     event.preventDefault(); setError(""); setBusy(true);
+    let requestStage = "session";
     try {
       if (!candidateId) throw new Error("Choose a resume before preparing your interview.");
       let activeSessionId = sessionId;
@@ -321,9 +363,18 @@ function PreparePage() {
         activeSessionId = created.session_id;
         setSessionId(activeSessionId);
       }
+      requestStage = "generation";
       const result = await requestJson("/interview/generate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ candidate_id: Number(candidateId), session_id: activeSessionId, count, job_role: jobRole.trim() || null, job_description: jobDescription.trim() || null }) });
-      setGenerated(result);
-    } catch (generateError) { setError(generateError.message); }
+      setGenerated({ ...result, mode: interviewMode });
+    } catch (generateError) {
+      console.error("Question preparation request failed", {
+        stage: requestStage,
+        status: generateError.status,
+        errorType: generateError.networkErrorType || generateError.name || "Error",
+        message: generateError.message,
+      });
+      setError(questionGenerationErrorMessage(generateError, requestStage));
+    }
     finally { setBusy(false); }
   }
   const selected = resumes?.find((item) => item.candidate_id === Number(candidateId));
@@ -331,16 +382,95 @@ function PreparePage() {
     {resumes === null ? <LoadingState label="Loading your profiles…" /> : resumes.length === 0 ? <EmptyState title="Add a resume first" text="Your resume profile gives the question generator candidate-specific evidence." action={<Link className="primary-button" to="/resumes">Go to My resumes</Link>} /> : <form className="prepare-form" onSubmit={generate}>
       <section className="form-section"><div className="form-section-heading"><span className="step-number">01</span><div><h2>Choose a resume</h2><p>Questions use the profile you reviewed in My resumes.</p></div></div><label className="field-label" htmlFor="resume-select">Resume profile<select id="resume-select" value={candidateId} onChange={(event) => { setCandidateId(Number(event.target.value)); setSessionId(null); setGenerated(null); }}><option value="">Select a resume</option>{resumes.map((item) => <option key={item.candidate_id} value={item.candidate_id}>{item.name || item.filename || `Resume ${item.candidate_id}`} · {item.skills.length} skills</option>)}</select></label>{selected && <div className="selected-profile"><span className="resume-mini-icon"><NavIcon name="file" /></span><div><strong>{selected.filename || "Resume profile"}</strong><span>{selected.skills.slice(0, 6).join(" · ")}{selected.skills.length > 6 ? ` · +${selected.skills.length - 6} more` : ""}</span></div><Link to="/resumes">Review profile</Link></div>}</section>
       <section className="form-section"><div className="form-section-heading"><span className="step-number">02</span><div><h2>Choose interview context</h2><p>Leave both role fields empty for a resume-only practice session.</p></div></div><label className="field-label" htmlFor="job-role">Target role <span className="optional-label">Optional</span><input id="job-role" value={jobRole} maxLength={100} onChange={(event) => setJobRole(event.target.value)} placeholder="e.g. Python Developer" /></label><label className="field-label" htmlFor="job-description">Job description <span className="optional-label">Optional</span><textarea id="job-description" value={jobDescription} maxLength={8000} rows={6} onChange={(event) => setJobDescription(event.target.value)} placeholder="Paste the role requirements. Only this session's provided context is used." /></label></section>
-      <section className="form-section form-section-last"><div className="form-section-heading"><span className="step-number">03</span><div><h2>Set interview length</h2><p>Choose a focused practice length.</p></div></div><div className="length-options">{[5, 7, 10].map((length) => <button type="button" key={length} onClick={() => setCount(length)} className={`length-option ${count === length ? "length-selected" : ""}`} aria-pressed={count === length}><strong>{length}</strong><span>questions</span></button>)}</div></section>
+      <fieldset className="form-section interview-mode-section"><legend>Choose interview mode</legend><p>Both modes use your existing personalized questions and AI feedback.</p><div className="mode-options"><label className={`mode-option ${interviewMode === "voice" ? "mode-selected" : ""}`}><input type="radio" name="interview-mode" value="voice" checked={interviewMode === "voice"} onChange={() => { setInterviewMode("voice"); setGenerated((previous) => previous ? { ...previous, mode: "voice" } : previous); }} /><span><strong>Voice Interview</strong><small>Spoken questions and microphone answers.</small></span></label><label className={`mode-option ${interviewMode === "camera" ? "mode-selected" : ""}`}><input type="radio" name="interview-mode" value="camera" checked={interviewMode === "camera"} onChange={() => { setInterviewMode("camera"); setGenerated((previous) => previous ? { ...previous, mode: "camera" } : previous); }} /><span><strong>Live Camera Interview</strong><small>Optional local face-presence and approximate head-pose cues.</small></span></label></div></fieldset>
+      <section className="form-section form-section-last"><div className="form-section-heading"><span className="step-number">04</span><div><h2>Set interview length</h2><p>Choose a focused practice length.</p></div></div><div className="length-options">{[5, 7, 10].map((length) => <button type="button" key={length} onClick={() => setCount(length)} className={`length-option ${count === length ? "length-selected" : ""}`} aria-pressed={count === length}><strong>{length}</strong><span>questions</span></button>)}</div></section>
       {error && <p className="error-banner" role="alert">{error}</p>}
-      {generated ? <div className="generation-success"><span className="success-check">✓</span><div><strong>{generated.questions.length} grounded questions are ready.</strong><p>Review the evidence before you begin. You can always come back to your saved answers.</p></div><Link className="primary-button" to={`/interview/${generated.session_id}`}>Start interview <NavIcon name="arrow" /></Link></div> : <button className="primary-button prepare-submit" type="submit" disabled={busy || !candidateId}>{busy ? "Preparing grounded questions…" : `Generate ${count} interview questions`}</button>}
+      {generated ? <div className="generation-success"><span className="success-check">✓</span><div><strong>{generated.questions.length} grounded questions are ready.</strong><p>{generated.mode === "camera" ? "Camera permission and local calibration will be requested when you start." : "Review the evidence before you begin. You can always come back to your saved answers."}</p></div><Link className="primary-button" to={`/interview/${generated.session_id}?mode=${generated.mode}`}>Start interview <NavIcon name="arrow" /></Link></div> : <button className="primary-button prepare-submit" type="submit" disabled={busy || !candidateId}>{busy ? "Preparing grounded questions…" : `Generate ${count} interview questions`}</button>}
     </form>}
   </Page>;
+}
+
+function VoiceAnswerControls({ answer, onTranscript, onSpeak, onStopSpeech, speechState, questionId }) {
+  const recognitionRef = useRef(null);
+  const [listening, setListening] = useState(false);
+  const [notice, setNotice] = useState("");
+  const supported = Boolean(getSpeechRecognitionConstructor());
+
+  useEffect(() => () => {
+    try { recognitionRef.current?.stop?.(); } catch { /* Recognition may already have stopped. */ }
+  }, [questionId]);
+
+  function startListening() {
+    const Recognition = getSpeechRecognitionConstructor();
+    if (!Recognition) {
+      setNotice("Speech recognition is not supported in this browser. Type your answer below.");
+      return;
+    }
+    setNotice("");
+    const recognition = new Recognition();
+    recognitionRef.current = recognition;
+    recognition.lang = "en-US";
+    recognition.continuous = false;
+    recognition.interimResults = true;
+    recognition.onstart = () => setListening(true);
+    recognition.onresult = (event) => {
+      const transcript = Array.from(event.results || []).map((result) => result[0]?.transcript || "").join(" ").trim();
+      if (transcript) onTranscript(transcript);
+    };
+    recognition.onerror = (event) => {
+      setListening(false);
+      const messages = {
+        "not-allowed": "Microphone access was denied. Allow microphone access in your browser settings or type your answer below.",
+        "service-not-allowed": "The browser speech service is unavailable. Type your answer below.",
+        "audio-capture": "No microphone was found. Connect a microphone or type your answer below.",
+        network: "Speech recognition could not reach its service. Check your connection or type your answer below.",
+        "no-speech": "No speech was detected. Try again or type your answer below.",
+      };
+      setNotice(messages[event.error] || "Speech recognition stopped. You can try again or type your answer below.");
+    };
+    recognition.onend = () => setListening(false);
+    try { recognition.start(); }
+    catch {
+      setListening(false);
+      setNotice("The microphone could not start. Check browser permission or type your answer below.");
+    }
+  }
+
+  function stopListening() {
+    recognitionRef.current?.stop?.();
+    setListening(false);
+  }
+
+  return <div className="voice-controls" aria-label="Voice answer controls">
+    <div className="voice-control-buttons">
+      {listening
+        ? <button type="button" className="voice-listening" onClick={stopListening} aria-label="Stop microphone">● Listening… Stop</button>
+        : <button type="button" className="secondary-button" onClick={startListening} aria-label="Start microphone">🎙 {supported ? "Answer with microphone" : "Microphone unavailable"}</button>}
+      <button type="button" className="secondary-button" onClick={onSpeak}>Replay question</button>
+      <button type="button" className="secondary-button" onClick={onStopSpeech}>Stop speech</button>
+    </div>
+    <p className="voice-hint" role="status">{listening ? "Listening. Speak your answer, then review the transcript below." : speechState === "speaking" ? "The interviewer is speaking. You can stop playback at any time." : speechState === "starting" ? "Starting question playback…" : "Your transcript stays editable. You can also type your answer."}</p>
+    {notice && <p className="voice-notice" role="alert">{notice}</p>}
+    {answer.trim() && <p className="transcript-ready" role="status">Transcript ready to review · {answer.trim().split(/\s+/).length} words</p>}
+  </div>;
 }
 
 function InterviewPage() {
   const { sessionId } = useParams();
   const navigate = useNavigate();
+  const [interviewSearchParams, setInterviewSearchParams] = useSearchParams();
+  const [cameraMode, setCameraMode] = useState(interviewSearchParams.get("mode") === "camera");
+  const [interviewStarted, setInterviewStarted] = useState(interviewSearchParams.get("mode") !== "camera");
+  const [attentionWarningCount, setAttentionWarningCount] = useState(0);
+  const [speechState, setSpeechState] = useState("idle");
+  const speechMountedRef = useRef(true);
+  useEffect(() => {
+    speechMountedRef.current = true;
+    return () => {
+      speechMountedRef.current = false;
+      stopSpeech(window);
+    };
+  }, []);
   const [interview, setInterview] = useState(null);
   const [answers, setAnswers] = useState({});
   const [skippedFollowups, setSkippedFollowups] = useState({});
@@ -349,11 +479,16 @@ function InterviewPage() {
   const [isCompleting, setIsCompleting] = useState(false);
   const [evaluationNotice, setEvaluationNotice] = useState("");
   const [currentIndex, setCurrentIndex] = useState(0);
+  const [confirmingQuestionId, setConfirmingQuestionId] = useState(null);
 
   async function loadInterview(advanceToUnanswered = false) {
     try {
       const result = await requestJson(`/interview/${sessionId}`);
       setInterview(result);
+      if (result.status === "completed") {
+        setCameraMode(false);
+        setInterviewStarted(true);
+      }
       const primaryQuestions = result.questions.filter((question) => !question.is_followup);
       if (advanceToUnanswered) {
         const nextUnanswered = primaryQuestions.findIndex((question) => !question.answers?.length);
@@ -379,6 +514,27 @@ function InterviewPage() {
     return () => window.clearInterval(timer);
   }, [sessionId, hasPendingEvaluation]);
 
+  function setPlaybackState(state) {
+    if (speechMountedRef.current) setSpeechState(state);
+  }
+
+  function playQuestion(text) {
+    if (!speakText(text, window, setPlaybackState)) {
+      setSpeechState("idle");
+      return false;
+    }
+    return true;
+  }
+
+  function stopQuestionSpeech() {
+    stopSpeech(window);
+  }
+
+  const primaryQuestionForSpeech = interview?.questions?.filter((question) => !question.is_followup)?.[currentIndex];
+  useEffect(() => {
+    if (primaryQuestionForSpeech?.question && (!cameraMode || interviewStarted)) playQuestion(primaryQuestionForSpeech.question);
+  }, [primaryQuestionForSpeech?.id, cameraMode, interviewStarted]);
+
   async function submitAnswer(questionId) {
     setBusyQuestion(questionId);
     setError("");
@@ -389,6 +545,8 @@ function InterviewPage() {
         body: JSON.stringify({ question_id: questionId, answer: answers[questionId] || "" }),
       });
       setEvaluationNotice(result.message || "");
+      if (result.follow_up_question?.question) playQuestion(result.follow_up_question.question);
+      setConfirmingQuestionId(null);
       await loadInterview(true);
     } catch (submitError) { setError(submitError.message); }
     finally { setBusyQuestion(null); }
@@ -412,6 +570,8 @@ function InterviewPage() {
     setError("");
     try {
       await requestJson(`/interview/${sessionId}/complete`, { method: "POST" });
+      setCameraMode(false);
+      setInterviewStarted(true);
       const refreshed = await requestJson(`/interview/${sessionId}`);
       setInterview(refreshed);
       navigate(`/report/${sessionId}`);
@@ -427,6 +587,17 @@ function InterviewPage() {
     <p>Session {sessionId}. Answers receive semantic feedback. Written clarity reflects only the written response; confidence and spoken communication are not assessed.</p>
     {error && <p className="error" role="alert">{error}</p>}
     {evaluationNotice && <p className="evaluation-notice" role="status">{evaluationNotice}</p>}
+    {cameraMode && <CameraAttentionPanel
+      onStarted={() => setInterviewStarted(true)}
+      onFallback={() => {
+        setCameraMode(false);
+        setInterviewStarted(true);
+        setInterviewSearchParams({}, { replace: true });
+      }}
+      onWarningCount={setAttentionWarningCount}
+    />}
+    {cameraMode && !interviewStarted && <p className="camera-start-hint" role="status">Enable and calibrate the camera above to start the interview. You can switch to voice-only mode at any time.</p>}
+    {(!cameraMode || interviewStarted) && <>
     {!interview && !error && <p>Loading interview…</p>}
     {interview && interview.questions.filter((item) => !item.is_followup).length === 0 && <p>No questions have been generated for this session yet.</p>}
     {interview?.questions.some((item) => !item.is_followup) && (() => {
@@ -444,8 +615,18 @@ function InterviewPage() {
         return <>
           <label htmlFor={`answer-${item.id}`}>{label}</label>
           <textarea id={`answer-${item.id}`} maxLength={10000} rows={5} value={answers[item.id] || ""} onChange={(event) => setAnswers((previous) => ({ ...previous, [item.id]: event.target.value }))} />
+          <VoiceAnswerControls
+            answer={answers[item.id] || ""}
+            onTranscript={(transcript) => setAnswers((previous) => ({ ...previous, [item.id]: transcript }))}
+            onSpeak={() => { if (!playQuestion(item.question)) setError("Spoken playback is unavailable in this browser. You can still read and answer the question."); }}
+            onStopSpeech={stopQuestionSpeech}
+            speechState={speechState}
+            questionId={item.id}
+          />
           {saved?.evaluation_status === "in_progress" && <p role="status">Evaluation is in progress. Your answer is saved. You can continue to the next question.</p>}
-          {canSubmit && <button type="button" disabled={busyQuestion === item.id || (!retryAllowed && !(answers[item.id] || "").trim())} onClick={() => submitAnswer(item.id)}>{busyQuestion === item.id ? "Saving and evaluating…" : saved?.evaluation_status === "legacy" ? "Evaluate semantically" : retryAllowed ? "Retry evaluation" : item.is_followup ? "Submit follow-up answer" : currentIndex === total - 1 ? "Submit final answer" : "Submit answer and continue"}</button>}
+          {canSubmit && (confirmingQuestionId === item.id
+            ? <div className="answer-confirmation" role="group" aria-label="Confirm answer submission"><span>Submit this reviewed answer for AI evaluation?</span><button type="button" disabled={busyQuestion === item.id} onClick={() => submitAnswer(item.id)}>{busyQuestion === item.id ? "Saving and evaluating…" : "Confirm & submit"}</button><button type="button" className="secondary-button" onClick={() => setConfirmingQuestionId(null)}>Keep editing</button></div>
+            : <button type="button" disabled={busyQuestion === item.id || (!retryAllowed && !(answers[item.id] || "").trim())} onClick={() => setConfirmingQuestionId(item.id)}>{saved?.evaluation_status === "legacy" ? "Review evaluation" : retryAllowed ? "Review retry" : "Review & submit answer"}</button>)}
         </>;
       };
       return <section className="question-card" key={question.id}>
@@ -453,6 +634,7 @@ function InterviewPage() {
       <progress className="interview-progress" value={currentIndex + 1} max={total} aria-label={`Question ${currentIndex + 1} of ${total}`} />
       <p className="eyebrow">{question.category || "Interview question"} · {question.difficulty}</p>
       <h2>{question.question}</h2>
+      <div className="question-speech-actions"><button type="button" className="secondary-button" onClick={() => { if (!playQuestion(question.question)) setError("Spoken playback is unavailable in this browser."); }}>▶ Play question</button><button type="button" className="secondary-button" onClick={stopQuestionSpeech}>■ Stop speech</button></div>
       <p className="skill-tags">Skills: {(question.skill_tags || question.expected_concepts || []).join(", ")}</p>
       <GroundingFacts facts={question.supporting_facts} />
       {question.answers.map((item) => <EvaluationPanel key={item.id} answer={item} />)}
@@ -472,12 +654,14 @@ function InterviewPage() {
       </div>
       {allAnswered && !sessionCompleted && <section className="completion-panel">
         <p className="next-step" role="status">All primary interview answers are saved. Optional follow-ups may be answered or skipped.</p>
+        {attentionWarningCount > 0 && <p className="camera-warning-count">Attention reminders: {attentionWarningCount} <span>Informational only; they do not affect answer evaluations or scores.</span></p>}
         {answerPending && <p role="status">Waiting for a pending answer evaluation to finish before completion.</p>}
         <button type="button" className="complete-interview-button" disabled={isCompleting || busyQuestion !== null || answerPending} onClick={completeInterview}>{isCompleting ? "Completing interview…" : "Complete Interview & View Report"}</button>
       </section>}
       {sessionCompleted && <Link className="complete-interview-button button-link" to={`/report/${sessionId}`}>View final report</Link>}
     </section>;
     })()}
+    </>}
   </Page>;
 }
 

@@ -140,6 +140,170 @@ describe("authenticated product screens", () => {
     expect(await screen.findByText("Overall semantic score: 8.1/10")).toBeTruthy();
   });
 
+  it.each([
+    { mode: "voice", count: 5 },
+    { mode: "voice", count: 7 },
+    { mode: "camera", count: 5 },
+    { mode: "camera", count: 7 },
+  ])("generates $count questions in $mode mode without changing the shared API payload and preserves the mode", async ({ mode, count }) => {
+    signedIn = true;
+    const sessionId = 817;
+    let generationBody;
+    fetchMock.mockImplementation(async (input, options = {}) => {
+      const path = new URL(String(input), window.location.origin).pathname.replace(/^\/api/, "");
+      const method = (options.method || "GET").toUpperCase();
+      if (path === "/auth/csrf") return jsonResponse({ csrf_token: "prepare-csrf" });
+      if (path === "/auth/me") return jsonResponse(currentUser);
+      if (path === "/resumes") return jsonResponse({ items: [resume], total: 1 });
+      if (path === "/resumes/11/sessions" && method === "POST") return jsonResponse({ session_id: sessionId });
+      if (path === "/interview/generate" && method === "POST") {
+        generationBody = JSON.parse(options.body);
+        return jsonResponse({ session_id: sessionId, generator: "gemini", questions: Array.from({ length: count }, (_, index) => ({
+          id: 900 + index, question: `Synthetic question ${index + 1}`, category: "Technical", difficulty: "medium",
+          expected_concepts: ["Python"], skill_tags: ["Python"], supporting_facts: [], answers: [], follow_ups: [],
+        })) });
+      }
+      if (path === `/interview/${sessionId}`) return jsonResponse({
+        session_id: sessionId, candidate_id: 11, status: "active", profile: { skills: ["Python"], projects: [] },
+        questions: Array.from({ length: count }, (_, index) => ({
+          id: 900 + index, question: `Synthetic question ${index + 1}`, category: "Technical", difficulty: "medium",
+          expected_concepts: ["Python"], skill_tags: ["Python"], supporting_facts: [], answers: [], follow_ups: [],
+        })),
+      });
+      return jsonResponse({ detail: `Unhandled preparation request ${method} ${path}` }, 404);
+    });
+    window.history.replaceState({}, "", "/prepare?candidate_id=11");
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("heading", { name: "Set up your practice" });
+    if (mode === "camera") await user.click(screen.getByRole("radio", { name: /Live Camera Interview/ }));
+    if (count === 7) await user.click(screen.getByRole("button", { name: "7 questions" }));
+    await user.click(screen.getByRole("button", { name: `Generate ${count} interview questions` }));
+    const startLink = await screen.findByRole("link", { name: /Start interview/ });
+    expect(generationBody).toEqual({ candidate_id: 11, session_id: sessionId, count, job_role: null, job_description: null });
+    expect(startLink.getAttribute("href")).toBe(`/interview/${sessionId}?mode=${mode}`);
+    await user.click(startLink);
+    await waitFor(() => expect(window.location.pathname).toBe(`/interview/${sessionId}`));
+    expect(window.location.search).toBe(`?mode=${mode}`);
+    if (mode === "camera") expect(await screen.findByRole("button", { name: "Enable camera & calibrate" })).toBeTruthy();
+  });
+
+  it("captures an editable spoken transcript, confirms submission, speaks a follow-up, and completes the report flow", async () => {
+    signedIn = true;
+    window.history.replaceState({}, "", "/interview/73");
+    let answer = null;
+    let followup = false;
+    let completed = false;
+    const question = { id: 501, question: "Describe a project where you used Python.", category: "Project", difficulty: "medium", skill_tags: ["Python"], supporting_facts: [], answers: [], follow_ups: [] };
+    const followupQuestion = { id: 502, question: "How did you validate the result?", is_followup: true, answers: [], supporting_facts: [] };
+    fetchMock.mockImplementation(async (input, options = {}) => {
+      const path = new URL(String(input), window.location.origin).pathname.replace(/^\/api/, "");
+      const method = (options.method || "GET").toUpperCase();
+      if (path === "/auth/csrf") return jsonResponse({ csrf_token: "voice-csrf" });
+      if (path === "/auth/me") return jsonResponse(currentUser);
+      if (path === "/interview/73" && method === "GET") return jsonResponse({
+        session_id: 73, candidate_id: 11, status: completed ? "completed" : "active", job_role: "Python Developer",
+        profile: { skills: ["Python"], projects: [] },
+        questions: [{ ...question, answers: answer ? [{ id: 601, answer, evaluation_status: "completed", evaluation: null }] : [], follow_ups: followup ? [followupQuestion] : [] }],
+      });
+      if (path === "/interview/73/answers" && method === "POST") {
+        answer = JSON.parse(options.body).answer;
+        followup = true;
+        return jsonResponse({ id: 601, question_id: 501, evaluation_status: "completed", message: "Answer evaluated.", follow_up_question: { id: 502, question: followupQuestion.question, is_followup: true } });
+      }
+      if (path === "/interview/73/complete" && method === "POST") { completed = true; return jsonResponse({ session_id: 73 }); }
+      if (path === "/interview/73/report") return jsonResponse({ id: 90, session_id: 73, overall_score: 7.5, summary: { primary_answered_count: 1, primary_question_count: 1, semantic_evaluation_count: 1, evaluation_unavailable_count: 0, overall_score: 7.5, dimension_scores: null, question_results: [], follow_up_results: [] } });
+      return jsonResponse({ detail: `Unhandled voice test request ${method} ${path}` }, 404);
+    });
+
+    const recognitionInstances = [];
+    class MockRecognition {
+      start() { this.onstart?.(); }
+      stop() { this.onend?.(); }
+      constructor() { recognitionInstances.push(this); }
+    }
+    const spoken = [];
+    const speechQueue = [];
+    const speechCancel = vi.fn(() => {
+      const cancelled = speechQueue.splice(0);
+      cancelled.forEach((utterance) => utterance.onerror?.({ error: "canceled" }));
+    });
+    class MockUtterance { constructor(text) { this.text = text; } }
+    vi.stubGlobal("SpeechRecognition", MockRecognition);
+    vi.stubGlobal("SpeechSynthesisUtterance", MockUtterance);
+    vi.stubGlobal("speechSynthesis", { cancel: speechCancel, speak: (utterance) => { spoken.push(utterance.text); speechQueue.push(utterance); utterance.onstart?.(); } });
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: question.question })).toBeTruthy();
+    await waitFor(() => expect(spoken.filter((text) => text === question.question)).toHaveLength(1));
+    const initialUtterance = speechQueue[0];
+    await user.click(screen.getByRole("button", { name: "Stop speech" }));
+    expect(speechCancel).toHaveBeenCalled();
+    expect(speechQueue).toHaveLength(0);
+    expect(screen.getByText("Your transcript stays editable. You can also type your answer.")).toBeTruthy();
+    // The question's effect is keyed by question ID: stopping it does not schedule a new utterance.
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    expect(spoken.filter((text) => text === question.question)).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: "Replay question" }));
+    expect(spoken.filter((text) => text === question.question)).toHaveLength(2);
+    const replayUtterance = speechQueue[0];
+    await user.click(screen.getByRole("button", { name: "Stop speech" }));
+    expect(speechQueue).toHaveLength(0);
+    initialUtterance.onend?.();
+    expect(screen.getByText("Your transcript stays editable. You can also type your answer.")).toBeTruthy();
+    replayUtterance.onend?.();
+
+    await user.click(screen.getByRole("button", { name: "Start microphone" }));
+    expect(await screen.findByText(/Listening\. Speak your answer/)).toBeTruthy();
+    recognitionInstances[0].onresult({ results: [[{ transcript: "I built a small project" }]] });
+    const transcript = screen.getByLabelText("Your answer");
+    await waitFor(() => expect(transcript.value).toBe("I built a small project"));
+    fireEvent.change(transcript, { target: { value: "I built a Python project and validated it with tests." } });
+    await user.click(screen.getByRole("button", { name: "Review & submit answer" }));
+    expect(await screen.findByText("Submit this reviewed answer for AI evaluation?")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Confirm & submit" }));
+    expect(await screen.findByText(followupQuestion.question)).toBeTruthy();
+    await waitFor(() => expect(spoken).toContain(followupQuestion.question));
+    expect(JSON.parse(fetchMock.mock.calls.find(([input, options]) => String(input).endsWith("/interview/73/answers") && options?.method === "POST")[1].body).answer).toBe("I built a Python project and validated it with tests.");
+    await user.click(await screen.findByRole("button", { name: "Complete Interview & View Report" }));
+    expect(await screen.findByRole("heading", { name: "Interview performance report" })).toBeTruthy();
+    expect(await screen.findByText("Overall semantic score: 7.5/10")).toBeTruthy();
+  });
+
+  it("keeps typed answers available when speech is unsupported or microphone permission is denied", async () => {
+    signedIn = true;
+    window.history.replaceState({}, "", "/interview/73");
+    fetchMock.mockImplementation(async (input) => {
+      const path = new URL(String(input), window.location.origin).pathname.replace(/^\/api/, "");
+      if (path === "/auth/csrf") return jsonResponse({ csrf_token: "voice-csrf" });
+      if (path === "/auth/me") return jsonResponse(currentUser);
+      if (path === "/interview/73") return jsonResponse({ session_id: 73, candidate_id: 11, status: "active", questions: [{ id: 501, question: "Describe a project where you used Python.", category: "Project", difficulty: "medium", answers: [], follow_ups: [] }] });
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal("SpeechRecognition", undefined);
+    vi.stubGlobal("webkitSpeechRecognition", undefined);
+    const user = userEvent.setup();
+    render(<App />);
+    const microphone = await screen.findByRole("button", { name: "Start microphone" });
+    await user.click(microphone);
+    expect((await screen.findByRole("alert")).textContent).toContain("not supported in this browser");
+    expect(screen.getByLabelText("Your answer")).toBeTruthy();
+
+    let deniedRecognition;
+    class DeniedRecognition {
+      constructor() { deniedRecognition = this; }
+      start() { this.onstart?.(); }
+      stop() { this.onend?.(); }
+    }
+    vi.stubGlobal("SpeechRecognition", DeniedRecognition);
+    await user.click(screen.getByRole("button", { name: "Start microphone" }));
+    await screen.findByText(/Listening\. Speak your answer/);
+    deniedRecognition.onerror({ error: "not-allowed" });
+    expect((await screen.findByRole("alert")).textContent).toContain("Microphone access was denied");
+    expect(screen.getByLabelText("Your answer")).toBeTruthy();
+  });
+
   it("shows sanitized API failures instead of blank dashboard content", async () => {
     signedIn = true;
     fetchMock.mockImplementation(async (input) => {
