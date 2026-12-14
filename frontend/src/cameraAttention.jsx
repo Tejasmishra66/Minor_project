@@ -42,6 +42,13 @@ const STATUS_LABELS = {
   "multiple-faces": "Multiple faces detected. Please ensure only the candidate is in the frame.",
 };
 
+function attentionWarningText(status) {
+  if (status === "looking-away") return "ATTENTION WARNING — Please look towards your screen!";
+  if (status === "no-face") return "Face not detected. Please position yourself in front of the camera.";
+  if (status === "multiple-faces") return "Multiple faces detected. Please ensure only the candidate is in the frame.";
+  return "";
+}
+
 function cameraErrorMessage(error) {
   if (error?.name === "NotAllowedError" || error?.name === "PermissionDeniedError") {
     return "Camera permission was denied. You can continue this interview in voice-only mode.";
@@ -207,8 +214,9 @@ export function CameraAttentionPanel({
   return <section className="camera-interview-panel" aria-label="Live camera interview">
     <div className="camera-panel-header">
       <div><p className="eyebrow">LIVE CAMERA MODE</p><h2>Approximate attention monitoring</h2></div>
-      {phase === "monitoring" && <span className={`attention-pill ${warningStatus ? "attention-warning" : "attention-ok"}`} role="status">{STATUS_LABELS[attention.status] || "Attention OK"}</span>}
+      {phase === "monitoring" && !warningStatus && <span className="attention-pill attention-ok" role="status">Attention OK</span>}
     </div>
+    {phase === "monitoring" && warningStatus && <div key={attention.status} className={`attention-alert attention-alert-${attention.status}`} role="alert" aria-live="assertive"><span className="attention-alert-icon" aria-hidden="true">!</span><strong>{attentionWarningText(attention.status)}</strong></div>}
     {phase !== "monitoring" && <p className="camera-disclosure">Camera frames are analyzed in this browser. No video or face images are recorded, stored, or sent to Gemini. MediaPipe also sends general SDK usage and performance metrics to Google. This is an approximate head-pose cue, not eye tracking or cheating detection.</p>}
     <div className="camera-preview-wrap" hidden={!live}><video ref={videoRef} className="camera-preview" autoPlay muted playsInline aria-label="Live webcam preview" /><span className="camera-live-badge">● LOCAL PREVIEW</span></div>
     {phase === "idle" && <div className="camera-actions"><button type="button" className="primary-button" onClick={enableCamera}>Enable camera & calibrate</button><button type="button" className="secondary-button" onClick={continueVoiceOnly}>Continue voice-only instead</button></div>}

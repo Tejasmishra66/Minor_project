@@ -9,6 +9,7 @@ import "./styles.css";
 
 const API = "/api";
 let csrfToken = "";
+let csrfInitialization = null;
 const AuthContext = createContext(null);
 
 class ApiRequestError extends Error {
@@ -20,13 +21,45 @@ class ApiRequestError extends Error {
   }
 }
 
-async function requestJson(path, options) {
-  const method = (options?.method || "GET").toUpperCase();
-  const headers = new Headers(options?.headers || {});
-  if (["POST", "PUT", "PATCH", "DELETE"].includes(method) && csrfToken) headers.set("X-CSRF-Token", csrfToken);
+async function initializeCsrf(forceRefresh = false) {
+  if (!forceRefresh && csrfToken) return csrfToken;
+  if (csrfInitialization) return csrfInitialization;
+  csrfInitialization = (async () => {
+    let response;
+    try {
+      response = await fetch(`${API}/auth/csrf`, { credentials: "include" });
+    } catch (networkError) {
+      throw new ApiRequestError(
+        "Could not reach the interview server. Check your connection and try again.",
+        null,
+        networkError?.name || "NetworkError",
+      );
+    }
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new ApiRequestError(body.detail || "Could not initialize secure requests.", response.status);
+    if (typeof body.csrf_token !== "string" || !body.csrf_token) {
+      throw new ApiRequestError("The server did not provide a security token. Refresh and try again.", response.status);
+    }
+    csrfToken = body.csrf_token;
+    return csrfToken;
+  })();
+  try { return await csrfInitialization; }
+  finally { csrfInitialization = null; }
+}
+
+async function requestJson(path, options = {}) {
+  const method = (options.method || "GET").toUpperCase();
+  const mutating = ["POST", "PUT", "PATCH", "DELETE"].includes(method);
+  const headers = new Headers(options.headers || {});
+  if (mutating) {
+    const authenticating = path === "/auth/login" || path === "/auth/register";
+    await initializeCsrf(authenticating);
+    headers.set("X-CSRF-Token", csrfToken);
+  }
+  const send = () => fetch(`${API}${path}`, { ...options, credentials: "include", headers: new Headers(headers) });
   let response;
   try {
-    response = await fetch(`${API}${path}`, { credentials: "include", ...options, headers });
+    response = await send();
   } catch (networkError) {
     throw new ApiRequestError(
       "Could not reach the interview server. Check your connection and try again.",
@@ -34,7 +67,21 @@ async function requestJson(path, options) {
       networkError?.name || "NetworkError",
     );
   }
-  const body = await response.json().catch(() => ({}));
+  let body = await response.json().catch(() => ({}));
+  if (mutating && response.status === 403 && body.detail === "CSRF token is missing or invalid. Refresh and try again.") {
+    csrfToken = "";
+    await initializeCsrf(true);
+    headers.set("X-CSRF-Token", csrfToken);
+    try { response = await send(); }
+    catch (networkError) {
+      throw new ApiRequestError(
+        "Could not reach the interview server. Check your connection and try again.",
+        null,
+        networkError?.name || "NetworkError",
+      );
+    }
+    body = await response.json().catch(() => ({}));
+  }
   if (response.status === 401 && path !== "/auth/me" && path !== "/auth/login" && typeof window !== "undefined") {
     window.dispatchEvent(new Event("resume-auth-expired"));
   }
@@ -81,7 +128,7 @@ function AuthProvider({ children }) {
     let active = true;
     const expire = () => { if (active) { setUser(null); setStatus("ready"); } };
     window.addEventListener("resume-auth-expired", expire);
-    requestJson("/auth/csrf")
+    initializeCsrf()
       .then(() => requestJson("/auth/me"))
       .then((current) => { if (active) { setUser(current); setStatus("ready"); } })
       .catch(() => { if (active) { setUser(null); setStatus("ready"); } });
@@ -102,6 +149,7 @@ function AuthProvider({ children }) {
 
   async function signOut() {
     await requestJson("/auth/logout", { method: "POST" });
+    csrfToken = "";
     setUser(null);
   }
 
@@ -116,8 +164,8 @@ function AuthProvider({ children }) {
 
 function useAuth() { return useContext(AuthContext); }
 
-function Page({ title, eyebrow, description, actions, children }) {
-  return <section className="page-content">
+function Page({ title, eyebrow, description, actions, children, className = "" }) {
+  return <section className={`page-content ${className}`.trim()}>
     <div className="page-heading">
       <div>{eyebrow && <p className="eyebrow">{eyebrow}</p>}<h1>{title}</h1>{description && <p className="page-description">{description}</p>}</div>
       {actions && <div className="page-actions">{actions}</div>}
@@ -134,6 +182,7 @@ function AuthPage({ mode }) {
   const [form, setForm] = useState({ fullName: "", email: "", password: "", confirmation: "" });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [passwordVisible, setPasswordVisible] = useState(false);
   if (status === "loading") return <main className="auth-screen"><div className="loading-card"><span className="spinner" />Restoring your secure session…</div></main>;
   if (user) return <Navigate to="/" replace />;
   async function submit(event) {
@@ -150,24 +199,132 @@ function AuthPage({ mode }) {
     finally { setBusy(false); }
   }
   return <main className="auth-screen">
-    <section className="auth-card">
-      <Link to="/login" className="brand-lockup"><span className="brand-mark">P</span><span>Practice<span className="brand-light">Room</span></span></Link>
-      <p className="eyebrow">RESUME INTERVIEW WORKSPACE</p>
+    <PublicHeader compact />
+    <div className="auth-layout">
+      <section className="auth-story"><p className="eyebrow">A MORE THOUGHTFUL WAY TO PRACTICE</p><h2>Turn your experience into a clearer interview story.</h2><p>PracticeRoom builds questions from your resume, then gives you structured feedback to help you prepare with intention.</p><div className="auth-story-note"><span className="privacy-dot" /> Your resume and interview history stay in your account workspace.</div></section>
+      <section className="auth-card">
+      <p className="eyebrow">{registering ? "CREATE YOUR WORKSPACE" : "CANDIDATE WORKSPACE"}</p>
       <h1>{registering ? "Create your account" : "Welcome back"}</h1>
-      <p className="muted">{registering ? "Build a private workspace for your interview preparation." : "Sign in to continue your interview preparation."}</p>
+      <p className="muted">{registering ? "Start building a more focused interview practice." : "Sign in to continue your interview preparation."}</p>
       {error && <p className="error-banner" role="alert">{error}</p>}
       <form className="auth-form" onSubmit={submit}>
-        {registering && <label>Full name<input autoComplete="name" value={form.fullName} maxLength={120} onChange={(event) => setForm({ ...form, fullName: event.target.value })} /></label>}
-        <label>Email address<input type="email" autoComplete="email" value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} /></label>
-        <label>Password<input type="password" autoComplete={registering ? "new-password" : "current-password"} value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} /></label>
-        {registering && <label>Confirm password<input type="password" autoComplete="new-password" value={form.confirmation} onChange={(event) => setForm({ ...form, confirmation: event.target.value })} /></label>}
+        {registering && <div className="auth-field"><label htmlFor="auth-full-name">Full name</label><input id="auth-full-name" autoComplete="name" value={form.fullName} maxLength={120} onChange={(event) => setForm({ ...form, fullName: event.target.value })} /></div>}
+        <div className="auth-field"><label htmlFor="auth-email">Email address</label><input id="auth-email" type="email" autoComplete="email" value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} /></div>
+        <div className="auth-field"><label htmlFor="auth-password">Password</label><div className="password-input-wrap"><input id="auth-password" type={passwordVisible ? "text" : "password"} autoComplete={registering ? "new-password" : "current-password"} value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} /><button className="password-toggle" type="button" aria-label={passwordVisible ? "Hide password" : "Show password"} aria-pressed={passwordVisible} onClick={() => setPasswordVisible((value) => !value)}>{passwordVisible ? "Hide" : "Show"}</button></div></div>
+        {registering && <div className="auth-field"><label htmlFor="auth-confirmation">Confirm password</label><div className="password-input-wrap"><input id="auth-confirmation" type={passwordVisible ? "text" : "password"} autoComplete="new-password" value={form.confirmation} onChange={(event) => setForm({ ...form, confirmation: event.target.value })} /><button className="password-toggle" type="button" aria-label={passwordVisible ? "Hide password" : "Show password"} aria-pressed={passwordVisible} onClick={() => setPasswordVisible((value) => !value)}>{passwordVisible ? "Hide" : "Show"}</button></div></div>}
         {registering && <small className="muted">Use at least 12 characters. Your password is protected with Argon2 hashing.</small>}
         <button className="primary-button full-width" type="submit" disabled={busy}>{busy ? "Please wait…" : registering ? "Create account" : "Sign in"}</button>
       </form>
       <p className="auth-switch">{registering ? "Already have an account?" : "New to PracticeRoom?"} <Link to={registering ? "/login" : "/register"}>{registering ? "Sign in" : "Create an account"}</Link></p>
-      <p className="auth-privacy">Your resume and interview history are private to your account.</p>
+      <p className="auth-privacy">Your account protects your resume and interview history.</p>
     </section>
+    </div>
+    <PublicFooter compact />
   </main>;
+}
+
+function PublicHeader({ compact = false }) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  return <header className={`public-header ${compact ? "public-header-compact" : ""}`}>
+    <Link to="/" className="brand-lockup" aria-label="PracticeRoom home" onClick={() => setMenuOpen(false)}><span className="brand-mark"><span>p</span></span><span>Practice<span className="brand-light">Room</span></span></Link>
+    {!compact && <button type="button" className="public-menu-toggle" aria-label={menuOpen ? "Close menu" : "Open menu"} aria-expanded={menuOpen} onClick={() => setMenuOpen((value) => !value)}><NavIcon name={menuOpen ? "close" : "menu"} /></button>}
+    {!compact && <nav className={`public-nav ${menuOpen ? "public-nav-open" : ""}`} aria-label="Public navigation">
+      <Link to="/" onClick={() => setMenuOpen(false)}>Home</Link>
+      <Link to="/#features" onClick={() => setMenuOpen(false)}>Features</Link>
+      <Link to="/#how-it-works" onClick={() => setMenuOpen(false)}>How it works</Link>
+      <Link to="/about" onClick={() => setMenuOpen(false)}>About</Link>
+      <Link to="/contact" onClick={() => setMenuOpen(false)}>Contact</Link>
+      <span className="public-nav-actions"><Link className="public-sign-in" to="/login" onClick={() => setMenuOpen(false)}>Sign in</Link><Link className="primary-button" to="/register" onClick={() => setMenuOpen(false)}>Get started <NavIcon name="arrow" /></Link></span>
+    </nav>}
+  </header>;
+}
+
+function PublicFooter({ compact = false }) {
+  return <footer className={`public-footer ${compact ? "public-footer-compact" : ""}`}>
+    <div className="public-footer-main"><div className="public-footer-brand"><Link to="/" className="brand-lockup"><span className="brand-mark"><span>p</span></span><span>Practice<span className="brand-light">Room</span></span></Link><p>Resume-grounded interview practice, built to help you prepare with purpose.</p></div>
+      {!compact && <div className="public-footer-links"><div><strong>Explore</strong><Link to="/#features">Features</Link><Link to="/#how-it-works">How it works</Link><Link to="/about">About</Link><Link to="/contact">Contact</Link></div><div><strong>Resources</strong><Link to="/privacy">Privacy policy</Link><Link to="/terms">Terms of service</Link><Link to="/login">Sign in</Link></div></div>}
+    </div>
+    <div className="public-footer-bottom"><span>© {new Date().getFullYear()} PracticeRoom</span><span>Practice guidance, not a hiring decision.</span>{!compact && <span className="footer-draft-note">Privacy and terms are draft product copy, not legal advice.</span>}</div>
+  </footer>;
+}
+
+function PublicPageFrame({ children }) {
+  return <div className="public-site"><PublicHeader /><main>{children}</main><PublicFooter /></div>;
+}
+
+const PUBLIC_FEATURES = [
+  { icon: "file", title: "Resume intelligence", text: "Upload a resume, review extracted skills and experience, and ground interview questions in your projects." },
+  { icon: "spark", title: "Personalized practice", text: "Generate technical questions from your resume, with optional role and job-description context and a focused interview length." },
+  { icon: "mic", title: "Live voice interviews", text: "Hear questions aloud, answer through your microphone, and review or edit the speech transcript before submission." },
+  { icon: "camera", title: "Optional camera mode", text: "Use a local webcam preview with face-presence and approximate head-direction cues. Camera access is optional." },
+  { icon: "layers", title: "Adaptive follow-ups", text: "When an answer warrants it, receive a follow-up that asks you to clarify or explore the topic further." },
+  { icon: "chart", title: "Structured feedback", text: "Review semantic feedback across correctness, understanding, relevance, completeness, application, and written clarity." },
+  { icon: "report", title: "Saved reports", text: "Revisit interview history, per-answer feedback, strengths, missing concepts, and improvement suggestions." },
+];
+
+function ProductPreview() {
+  return <div className="product-preview" aria-label="Illustrative PracticeRoom interview screen">
+    <div className="preview-window-bar"><span className="preview-dots"><i /><i /><i /></span><span>PracticeRoom <b>· Interview preview</b></span><span className="preview-window-status"><i /> LOCAL SESSION</span></div>
+    <div className="preview-content"><div className="preview-sidebar"><span className="preview-mini-mark">p</span><i /><i /><i /><i /></div>
+      <div className="preview-main"><div className="preview-topline"><span>PERSONALIZED PRACTICE</span><span className="preview-step">QUESTION 02 / 05</span></div><div className="preview-layout"><div className="preview-question"><div className="preview-ai-label"><span className="preview-ai-icon">✦</span> INTERVIEWER QUESTION</div><h3>How would you approach improving the reliability of a service?</h3><p>Grounded in your resume skills and selected interview context.</p><div className="preview-playback"><button type="button" tabIndex={-1} aria-hidden="true">▶</button><span>Question playback</span><div className="preview-wave">{Array.from({ length: 20 }, (_, index) => <i key={index} />)}</div></div><div className="preview-answer"><span>Your answer</span><div className="preview-answer-lines"><i /><i /><i /></div><small>Transcript stays editable before submission</small></div></div><div className="preview-camera"><div className="preview-camera-screen"><span className="preview-camera-caption">OPTIONAL CAMERA MODE</span><div className="preview-person"><span /><i /></div><span className="preview-attention"><i /> Attention OK</span></div><small>Approximate local attention cue</small></div></div>
+        <div className="preview-footer"><span><i /> Resume grounded</span><span>AI feedback follows submission</span></div>
+      </div>
+    </div>
+  </div>;
+}
+
+function LandingPage() {
+  const { user, status } = useAuth();
+  const location = useLocation();
+  useEffect(() => {
+    if (location.hash) window.setTimeout(() => document.getElementById(location.hash.slice(1))?.scrollIntoView({ behavior: "smooth" }), 0);
+  }, [location.hash]);
+  return <PublicPageFrame>
+    <section className="hero-section"><div className="hero-grid"><div className="hero-copy"><span className="hero-kicker"><i /> PERSONALIZED INTERVIEW PRACTICE</span><h1>Prepare smarter.<br /><span>Interview better.</span><br />Grow faster.</h1><p>PracticeRoom creates resume-grounded mock interviews, adapts follow-up questions to your answers, and gives you structured feedback on your technical strengths and skill gaps.</p><div className="hero-actions">{user ? <Link className="primary-button" to="/">Continue to dashboard <NavIcon name="arrow" /></Link> : <Link className="primary-button" to={status === "loading" ? "/login" : "/register"}>Get started <NavIcon name="arrow" /></Link>}<Link className="secondary-button" to="/#features">Explore features <NavIcon name="arrow" /></Link></div><div className="hero-assurance"><span><i /> Resume-grounded questions</span><span><i /> Voice first, camera optional</span></div></div><div className="hero-visual"><span className="preview-float-card"><span className="float-card-mark">✦</span><span><strong>Built around your experience</strong><small>Questions use your resume context</small></span></span><ProductPreview /><span className="hero-visual-caption">An interview workspace designed for focused practice</span></div></div><a className="hero-scroll-cue" href="#features">Explore the platform <span>↓</span></a></section>
+    <section id="features" className="public-section features-section"><div className="section-intro"><p className="eyebrow">PRACTICE THAT FEELS PERSONAL</p><h2>Everything you need to prepare with intention.</h2><p>One connected workspace for your resume, live interview practice, and clear next-step feedback.</p></div><div className="feature-grid">{PUBLIC_FEATURES.map((feature, index) => <article className="feature-card" key={feature.title}><span className="feature-icon"><NavIcon name={feature.icon} /></span><span className="feature-index">0{index + 1}</span><h3>{feature.title}</h3><p>{feature.text}</p></article>)}</div><p className="feature-footnote">Camera attention cues are approximate and informational. They are not eye tracking, identity recognition, or a measure of answer quality.</p></section>
+    <section id="how-it-works" className="public-section workflow-section"><div className="section-intro"><p className="eyebrow">A CLEAR PATH FROM RESUME TO REPORT</p><h2>Prepare in six simple steps.</h2><p>Each step builds on the work you have already done.</p></div><ol className="workflow-list">{[["01", "Create your account", "Open your private PracticeRoom workspace."], ["02", "Add a resume", "Review extracted skills, projects, and experience."], ["03", "Configure practice", "Choose a role context, length, and voice or camera mode."], ["04", "Answer questions", "Speak or type, then edit your transcript before submitting."], ["05", "Review feedback", "Get semantic evaluation and adaptive follow-ups when useful."], ["06", "Open your report", "Revisit saved feedback and interview history." ]].map(([number, title, text]) => <li key={number}><span className="workflow-number">{number}</span><div><h3>{title}</h3><p>{text}</p></div></li>)}</ol></section>
+    <section className="why-section"><div className="why-copy"><p className="eyebrow">WHY PRACTICEROOM</p><h2>Practice with your own experience at the center.</h2><p>Generic prompts can only take you so far. PracticeRoom starts from the skills and projects you provide, then helps you explain your thinking with structured feedback.</p><ul><li><span>✓</span> Questions grounded in your resume facts</li><li><span>✓</span> Follow-ups that respond to your answer</li><li><span>✓</span> Written, spoken, and optional camera practice</li><li><span>✓</span> A clear record of feedback across sessions</li></ul><Link className="text-link" to="/about">Learn about our purpose <NavIcon name="arrow" /></Link></div><div className="why-quote"><span className="quote-mark">“</span><p>Build a clearer way to talk about what you know, how you work, and what you want to learn next.</p><div className="quote-rule" /><small>THE PRACTICEROOM APPROACH</small></div></section>
+    <section className="public-section about-section"><div className="about-card"><div className="about-monogram">p<span>r</span></div><div><p className="eyebrow">ABOUT PRACTICEROOM</p><h2>Make interview preparation more thoughtful and accessible.</h2><p>PracticeRoom is built to help candidates prepare using their own resume evidence, practice at their own pace, and understand where an answer can become more complete. It is a practice tool, not a hiring system.</p><Link to="/about" className="text-link">Our purpose <NavIcon name="arrow" /></Link></div></div></section>
+    <section className="public-section faq-section"><div className="section-intro"><p className="eyebrow">GOOD TO KNOW</p><h2>Frequently asked questions.</h2></div><div className="faq-list">{[
+      ["What is PracticeRoom?", "A resume-based mock interview and skill-assessment platform for focused practice and structured coaching feedback."],
+      ["How does resume-based question generation work?", "The question service uses the skills, projects, education, and experience in your selected profile, plus any role context you provide."],
+      ["Can I answer using my voice?", "Yes. Supported browsers can read questions aloud and capture microphone speech. You can edit the transcript before submitting, or type an answer."],
+      ["Is camera mode compulsory?", "No. Camera mode is optional. Its video frames are processed in your browser for approximate face and head-direction cues."],
+      ["How are answers evaluated?", "AI feedback covers technical correctness, understanding, relevance, completeness, practical application, and written clarity. It is guidance for practice."],
+      ["Can I see my interview reports?", "Completed interviews and their available feedback can be revisited from interview history."],
+    ].map(([question, answer]) => <details key={question}><summary>{question}<span>+</span></summary><p>{answer}</p></details>)}</div></section>
+    <section className="closing-cta"><p className="eyebrow">YOUR NEXT PRACTICE STARTS HERE</p><h2>Bring your experience.<br />Build your confidence.</h2><p>Set up a focused mock interview from the resume you already have.</p><Link className="primary-button" to={user ? "/prepare" : "/register"}>{user ? "Prepare an interview" : "Create your account"} <NavIcon name="arrow" /></Link><small>No job-placement promises. Just purposeful practice.</small></section>
+  </PublicPageFrame>;
+}
+
+function PublicInfoPage({ page }) {
+  const content = {
+    features: { eyebrow: "THE PRACTICEROOM TOOLKIT", title: "Practice built around your experience.", description: "Explore the tools that connect resume evidence, live mock interviews, and structured feedback." },
+    about: { eyebrow: "OUR PURPOSE", title: "Practice should help you understand your own story.", description: "PracticeRoom gives candidates a place to work through resume-grounded questions, explain their thinking, and review useful feedback at their own pace." },
+    contact: { eyebrow: "CONTACT", title: "We welcome thoughtful feedback.", description: "A verified public contact channel has not been configured for this project yet. No contact form is shown because the application does not currently have a message-delivery endpoint." },
+  }[page];
+  return <PublicPageFrame><section className="public-info-hero"><p className="eyebrow">{content.eyebrow}</p><h1>{content.title}</h1><p>{content.description}</p>{page === "contact" && <div className="contact-config-note"><span className="feature-icon"><NavIcon name="mail" /></span><div><strong>Contact details are not configured</strong><p>Before publication, the project owner should replace this note with a verified email or support channel. No address, phone number, or office location is assumed.</p></div></div>}{page === "about" && <p className="draft-label">PracticeRoom is a practice product, not a hiring decision system.</p>}</section>{page === "features" && <section className="public-section features-section"><div className="feature-grid">{PUBLIC_FEATURES.map((feature, index) => <article className="feature-card" key={feature.title}><span className="feature-icon"><NavIcon name={feature.icon} /></span><span className="feature-index">0{index + 1}</span><h3>{feature.title}</h3><p>{feature.text}</p></article>)}</div><p className="feature-footnote">Camera attention cues are approximate and informational, not a technical answer score.</p><Link to="/#how-it-works" className="text-link">See how it works <NavIcon name="arrow" /></Link></section>}{page === "about" && <section className="public-section about-detail"><article><h2>Ground the practice in what you have done.</h2><p>Resume profiles provide the skills and experience from which questions are generated. Candidates can review and correct extracted details before practice.</p></article><article><h2>Make room to improve.</h2><p>Voice playback, editable transcripts, optional camera cues, and saved reports support different ways to prepare. Feedback remains informational and does not predict hiring outcomes.</p></article><Link className="primary-button" to="/register">Create an account <NavIcon name="arrow" /></Link></section>}</PublicPageFrame>;
+}
+
+function LegalPage({ type }) {
+  const privacy = type === "privacy";
+  return <PublicPageFrame><section className="public-info-hero legal-hero"><p className="eyebrow">{privacy ? "PRIVACY" : "TERMS"} · DRAFT</p><h1>{privacy ? "Privacy policy" : "Terms of service"}</h1><p>Draft product information for the PracticeRoom presentation. This copy has not received legal review.</p></section><article className="legal-content">{privacy ? <>
+    <h2>Information used to provide PracticeRoom</h2><p>PracticeRoom stores account details, uploaded resume files and extracted profile information, interview questions, submitted answers, evaluations, and reports so they can be used by your account.</p>
+    <h2>AI question generation and evaluation</h2><p>Resume profile facts and your submitted answer text are sent to the configured AI provider for question generation and evaluation. Review the project’s deployment and provider configuration before using real personal information.</p>
+    <h2>Voice and camera</h2><p>Speech recognition and speech playback use browser features where available. Camera mode processes video frames locally in the browser for approximate face presence and head direction. PracticeRoom does not record or store webcam images or video and does not send them to Gemini. The MediaPipe runtime may send general SDK usage and performance metrics to Google.</p>
+    <h2>Your account and data</h2><p>Authentication and candidate ownership controls restrict resume and interview records to their account. Contact the project owner through a verified channel once one is configured to ask about account data.</p>
+    <h2>Product status</h2><p>This page is a draft description of the current project behavior, not a complete privacy notice or legal advice.</p>
+  </> : <>
+    <h2>Practice use</h2><p>PracticeRoom provides mock interview questions and AI-generated coaching feedback for preparation. The feedback may be incomplete or incorrect and is not professional hiring advice.</p>
+    <h2>Candidate-provided material</h2><p>Only upload resume material you are authorized to use. Keep your account credentials private and review your profile details before generating questions.</p>
+    <h2>AI and browser features</h2><p>Question generation and answer evaluation depend on the configured AI provider. Voice and optional camera features depend on browser support and permissions. Camera attention cues are approximate and do not determine answer scores.</p>
+    <h2>Availability and changes</h2><p>This project is provided as an evolving practice application. Features and availability may change as the project develops.</p>
+    <h2>Draft status</h2><p>This page is preliminary product copy and has not received legal review.</p>
+  </>}</article></PublicPageFrame>;
+}
+
+function NotFoundPage() {
+  return <PublicPageFrame><section className="public-info-hero not-found-page"><p className="eyebrow">PAGE NOT FOUND</p><h1>This page isn’t here.</h1><p>The link may have changed. Return to the PracticeRoom home page or sign in to your workspace.</p><div className="hero-actions"><Link className="primary-button" to="/">Go home <NavIcon name="arrow" /></Link><Link className="secondary-button" to="/login">Sign in</Link></div></section></PublicPageFrame>;
 }
 
 function ProtectedLayout() {
@@ -179,21 +336,28 @@ function ProtectedLayout() {
   return <AppShell />;
 }
 
+function HomeRoute() {
+  const { user, status } = useAuth();
+  if (status === "loading") return <LandingPage />;
+  return user ? <AppShell><DashboardPage /></AppShell> : <LandingPage />;
+}
+
 const NAV_ITEMS = [
   ["Overview", "/", "grid"], ["My resumes", "/resumes", "file"], ["Prepare interview", "/prepare", "spark"],
   ["Interview history", "/history", "clock"], ["Performance", "/performance", "chart"],
   ["Learning roadmap", "/roadmap", "book"], ["Settings", "/settings", "settings"],
 ];
 
-function AppShell() {
+function AppShell({ children }) {
   const { user, signOut } = useAuth();
+  const navigate = useNavigate();
   const [menuOpen, setMenuOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
   const [error, setError] = useState("");
   const location = useLocation();
   async function logout() {
     setError("");
-    try { await signOut(); }
+    try { await signOut(); navigate("/", { replace: true }); }
     catch (logoutError) { setError(logoutError.message); }
   }
   return <div className="app-shell">
@@ -214,7 +378,7 @@ function AppShell() {
         </details>
       </header>
       {error && <div className="shell-error" role="alert">{error}</div>}
-      <Outlet />
+      <main className="app-page-region">{children || <Outlet />}</main>
       <footer className="app-footer">AI-generated coaching feedback is for practice and is not a hiring decision.</footer>
     </div>
   </div>;
@@ -229,6 +393,12 @@ function NavIcon({ name }) {
     chart: <><path d="M4 19V5M4 19h17" /><path d="m7 15 4-4 3 2 5-6" /></>,
     book: <><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v17H6.5A2.5 2.5 0 0 0 4 22z" /><path d="M4 5.5v14A2.5 2.5 0 0 1 6.5 17H20" /></>,
     settings: <><circle cx="12" cy="12" r="3" /><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.6a7 7 0 0 1-1.8 1l-.3 1.8h-2.8l-.3-1.8a7 7 0 0 1-1.8-1l-1.7.6-1.4-2.4L7.1 15a7 7 0 0 1 0-2l-1.4-1.1 1.4-2.4 1.7.6a7 7 0 0 1 1.8-1l.3-1.8h2.8l.3 1.8a7 7 0 0 1 1.8 1l1.7-.6 1.4 2.4-1.4 1.1a7 7 0 0 1-.1 2Z" /></>,
+    mic: <><rect x="9" y="2.5" width="6" height="12" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3.5M8.5 21.5h7" /></>,
+    camera: <><path d="M4 7h3l1.5-2h7L17 7h3a1.5 1.5 0 0 1 1.5 1.5v10A1.5 1.5 0 0 1 20 20H4a1.5 1.5 0 0 1-1.5-1.5v-10A1.5 1.5 0 0 1 4 7Z" /><circle cx="12" cy="13" r="3.4" /></>,
+    layers: <><path d="m12 3 9 5-9 5-9-5 9-5Z" /><path d="m3 12 9 5 9-5M3 16l9 5 9-5" /></>,
+    report: <><path d="M5 3h10l4 4v14H5z" /><path d="M14 3v5h5M8 12h8M8 16h8" /></>,
+    mail: <><rect x="3" y="5" width="18" height="14" rx="2" /><path d="m4 7 8 6 8-6" /></>,
+    close: <><path d="m6 6 12 12M18 6 6 18" /></>,
     menu: <><path d="M4 6h16M4 12h16M4 18h16" /></>,
     arrow: <><path d="M5 12h14M13 6l6 6-6 6" /></>,
   };
@@ -583,11 +753,11 @@ function InterviewPage() {
     }
   }
 
-  return <Page title="Interview">
-    <p>Session {sessionId}. Answers receive semantic feedback. Written clarity reflects only the written response; confidence and spoken communication are not assessed.</p>
+  return <Page title={cameraMode ? "Live camera interview" : "Voice interview"} eyebrow="PRACTICEROOM SESSION" description={`Session ${sessionId} · AI feedback is practice guidance. Written clarity reflects the submitted text; confidence and spoken communication are not assessed.`} className={`interview-page ${cameraMode ? "camera-interview-page" : "voice-interview-page"}`}>
     {error && <p className="error" role="alert">{error}</p>}
     {evaluationNotice && <p className="evaluation-notice" role="status">{evaluationNotice}</p>}
-    {cameraMode && <CameraAttentionPanel
+    <div className={`interview-stage ${cameraMode ? "camera-interview-stage" : "voice-interview-stage"}`}>
+    {cameraMode && <aside className="camera-stage-side" aria-label="Camera and attention status"><CameraAttentionPanel
       onStarted={() => setInterviewStarted(true)}
       onFallback={() => {
         setCameraMode(false);
@@ -595,8 +765,9 @@ function InterviewPage() {
         setInterviewSearchParams({}, { replace: true });
       }}
       onWarningCount={setAttentionWarningCount}
-    />}
-    {cameraMode && !interviewStarted && <p className="camera-start-hint" role="status">Enable and calibrate the camera above to start the interview. You can switch to voice-only mode at any time.</p>}
+    /></aside>}
+    <div className="interview-stage-main">
+    {cameraMode && !interviewStarted && <div className="camera-start-hint" role="status"><span className="status-dot" /> Enable and calibrate your camera to begin. You can switch to voice-only mode at any time.</div>}
     {(!cameraMode || interviewStarted) && <>
     {!interview && !error && <p>Loading interview…</p>}
     {interview && interview.questions.filter((item) => !item.is_followup).length === 0 && <p>No questions have been generated for this session yet.</p>}
@@ -662,6 +833,8 @@ function InterviewPage() {
     </section>;
     })()}
     </>}
+    </div>
+    </div>
   </Page>;
 }
 
@@ -833,21 +1006,26 @@ function EvaluationPanel({ answer }) {
 
 export function App() {
   return <AuthProvider><BrowserRouter><Routes>
+    <Route path="/" element={<HomeRoute />} />
     <Route path="/login" element={<AuthPage mode="login" />} />
     <Route path="/register" element={<AuthPage mode="register" />} />
-    <Route path="/" element={<ProtectedLayout />}>
-      <Route index element={<DashboardPage />} />
-      <Route path="upload" element={<Navigate to="/resumes" replace />} />
-      <Route path="resumes" element={<ResumesPage />} />
-      <Route path="prepare" element={<PreparePage />} />
-      <Route path="history" element={<HistoryPage />} />
-      <Route path="performance" element={<PerformancePage />} />
-      <Route path="roadmap" element={<RoadmapPage />} />
-      <Route path="settings" element={<SettingsPage />} />
-      <Route path="interview/:sessionId" element={<InterviewPage />} />
-      <Route path="report/:sessionId" element={<ReportPage />} />
-      <Route path="*" element={<Navigate to="/" replace />} />
+    <Route path="/features" element={<PublicInfoPage page="features" />} />
+    <Route path="/about" element={<PublicInfoPage page="about" />} />
+    <Route path="/contact" element={<PublicInfoPage page="contact" />} />
+    <Route path="/privacy" element={<LegalPage type="privacy" />} />
+    <Route path="/terms" element={<LegalPage type="terms" />} />
+    <Route element={<ProtectedLayout />}>
+      <Route path="/upload" element={<Navigate to="/resumes" replace />} />
+      <Route path="/resumes" element={<ResumesPage />} />
+      <Route path="/prepare" element={<PreparePage />} />
+      <Route path="/history" element={<HistoryPage />} />
+      <Route path="/performance" element={<PerformancePage />} />
+      <Route path="/roadmap" element={<RoadmapPage />} />
+      <Route path="/settings" element={<SettingsPage />} />
+      <Route path="/interview/:sessionId" element={<InterviewPage />} />
+      <Route path="/report/:sessionId" element={<ReportPage />} />
     </Route>
+    <Route path="*" element={<NotFoundPage />} />
   </Routes></BrowserRouter></AuthProvider>;
 }
 

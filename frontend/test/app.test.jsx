@@ -82,6 +82,28 @@ describe("authenticated product screens", () => {
 
   afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
+  it("shows the public landing page at the root for a signed-out visitor", async () => {
+    window.history.replaceState({}, "", "/");
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: /Prepare smarter/i })).toBeTruthy();
+    expect(screen.getByRole("navigation", { name: "Public navigation" })).toBeTruthy();
+    expect(screen.getAllByRole("link", { name: "Sign in" }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("link", { name: "Get started" }).length).toBeGreaterThan(0);
+    expect(screen.getByText("Camera attention cues are approximate and informational. They are not eye tracking, identity recognition, or a measure of answer quality.")).toBeTruthy();
+  });
+
+  it.each([
+    ["/features", /Practice built around your experience/],
+    ["/about", /Practice should help you understand your own story/],
+    ["/contact", /We welcome thoughtful feedback/],
+    ["/privacy", /Privacy policy/],
+    ["/terms", /Terms of service/],
+  ])("keeps public information route %s available without authentication", async (path, heading) => {
+    window.history.replaceState({}, "", path);
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: heading })).toBeTruthy();
+  });
+
   it("restores auth state and redirects protected pages to login", async () => {
     window.history.replaceState({}, "", "/history");
     render(<App />);
@@ -99,6 +121,75 @@ describe("authenticated product screens", () => {
     expect(screen.getByText("Your interview history starts here")).toBeTruthy();
     const loginCall = fetchMock.mock.calls.find(([input, options]) => String(input).includes("/auth/login") && options?.method === "POST");
     expect(loginCall?.[1]?.headers.get("X-CSRF-Token")).toBe("synthetic-csrf-token");
+    expect(loginCall?.[1]?.credentials).toBe("include");
+  });
+
+  it("reinitializes CSRF after logout before a second login", async () => {
+    const user = userEvent.setup();
+    signedIn = true;
+    window.history.replaceState({}, "", "/");
+    const initialApp = render(<App />);
+    await screen.findByRole("heading", { name: "Good to see you, Alex" });
+    await user.click(screen.getByText("Alex Morgan", { selector: ".account-name" }));
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    await screen.findByRole("heading", { name: /Prepare smarter/i });
+    initialApp.unmount();
+    render(<React.StrictMode><App /></React.StrictMode>);
+    await screen.findByRole("heading", { name: /Prepare smarter/i });
+    await user.click(screen.getAllByRole("link", { name: "Sign in" })[0]);
+    await screen.findByRole("heading", { name: "Welcome back" });
+    await user.type(screen.getByLabelText("Email address"), "alex@example.test");
+    await user.type(screen.getByLabelText("Password"), "a-long-synthetic-password");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("heading", { name: "Good to see you, Alex" })).toBeTruthy();
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).includes("/auth/csrf"))).toHaveLength(2);
+  });
+
+  it("creates a new account only after CSRF initialization and preserves credentials", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState({}, "", "/register");
+    render(<App />);
+    await screen.findByRole("heading", { name: "Create your account" });
+    await user.type(screen.getByLabelText("Full name"), "Taylor Candidate");
+    await user.type(screen.getByLabelText("Email address"), "taylor@example.test");
+    await user.type(screen.getByLabelText("Password"), "a-long-synthetic-password");
+    await user.type(screen.getByLabelText("Confirm password"), "a-long-synthetic-password");
+    await user.click(screen.getByRole("button", { name: "Create account" }));
+    expect(await screen.findByRole("heading", { name: "Good to see you, Alex" })).toBeTruthy();
+    const csrfCallIndex = fetchMock.mock.calls.findIndex(([input]) => String(input).includes("/auth/csrf"));
+    const registerCallIndex = fetchMock.mock.calls.findIndex(([input, options]) => String(input).includes("/auth/register") && options?.method === "POST");
+    const registerCall = fetchMock.mock.calls[registerCallIndex];
+    expect(csrfCallIndex).toBeGreaterThanOrEqual(0);
+    expect(registerCallIndex).toBeGreaterThan(csrfCallIndex);
+    expect(registerCall[1].headers.get("X-CSRF-Token")).toBe("synthetic-csrf-token");
+    expect(registerCall[1].credentials).toBe("include");
+  });
+
+  it("refreshes and retries once when the backend rejects a stale CSRF token", async () => {
+    const user = userEvent.setup();
+    const originalFetch = fetchMock.getMockImplementation();
+    let tokenNumber = 0;
+    let rejectFirstLogin = true;
+    fetchMock.mockImplementation(async (input, options = {}) => {
+      const path = new URL(String(input), window.location.origin).pathname.replace(/^\/api/, "");
+      if (path === "/auth/csrf") return jsonResponse({ csrf_token: `fresh-test-token-${++tokenNumber}` });
+      if (path === "/auth/login" && rejectFirstLogin) {
+        rejectFirstLogin = false;
+        return jsonResponse({ detail: "CSRF token is missing or invalid. Refresh and try again." }, 403);
+      }
+      return originalFetch(input, options);
+    });
+    window.history.replaceState({}, "", "/login");
+    render(<App />);
+    await screen.findByRole("heading", { name: "Welcome back" });
+    await user.type(screen.getByLabelText("Email address"), "alex@example.test");
+    await user.type(screen.getByLabelText("Password"), "a-long-synthetic-password");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("heading", { name: "Good to see you, Alex" })).toBeTruthy();
+    const loginCalls = fetchMock.mock.calls.filter(([input, options]) => String(input).includes("/auth/login") && options?.method === "POST");
+    expect(loginCalls).toHaveLength(2);
+    expect(loginCalls[0][1].headers.get("X-CSRF-Token")).toBe("fresh-test-token-1");
+    expect(loginCalls[1][1].headers.get("X-CSRF-Token")).toBe("fresh-test-token-2");
   });
 
   it("validates registration fields before sending account data", async () => {
